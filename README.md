@@ -1,6 +1,9 @@
-# 👟 무신사 체험단 자동화 (`musinsa-trial-auto`)
+# 👟 무신사 체험단 자동화 (`musinsa-trial-auto2`)
 
 자택 PC에서 Playwright + 로컬 웹 조종판(`http://127.0.0.1:8766`)으로 무신사 체험단 목록을 불러오고, 응모 화면 구조(DOM·API) 수집 및 자동 응모를 수행하는 도구입니다.
+
+> `musinsa-trial-auto` 최신 `main` 기반에 **엽2님 가족 기본값**을 적용한 저장소입니다.
+> `config.json` 이 기본값이므로 별도 `--profile` 없이 바로 실행하면 엽2님 기준으로 필터링됩니다.
 
 ## 빠른 시작 (Windows)
 1. `run.bat` 더블클릭 (Python 3·Playwright·Chromium 자동 확인/설치 후 조종판 실행)
@@ -24,7 +27,7 @@ python inspect_parser.py dumps/inspect_20261208_101500.json --top 3 --out dumps/
 
 ```
 python main.py --apply --event 51108 --size L                 # 드라이런(요청 명세만 출력)
-python main.py --apply --event 51108 --size L --profile yeob2 --fetch-detail
+python main.py --apply --event 51108 --size L --fetch-detail  # 기본값 = 엽2님 가족 기준
 python main.py --apply --event 51108 --size L --detail dumps/event_51108.json --send
 ```
 
@@ -33,7 +36,8 @@ python main.py --apply --event 51108 --size L --detail dumps/event_51108.json --
 - `--detail` 로 이벤트 상세 JSON(`/preuser/events/{id}` 응답)을 주면 `products[].optionItems[]` 에서
   사이즈에 맞는 `optionItemNo`·`productId` 를 자동으로 찾아 요청 바디에 채웁니다.
   `--fetch-detail` 은 상세를 직접 조회합니다(차단되는 네트워크에서는 실패).
-- `--config config.yeob2.json` 또는 `--profile yeob2` 로 엽2님 기준 설정을 씁니다.
+- `--config config.yeob2.json` 또는 `--profile yeob2` 로 엽2님 기준 설정을 명시적으로 쓸 수도 있습니다(내용은 `config.json` 기본값과 동일).
+- 기본 `config.json` 은 엽2님 가족 기준입니다 — 남성 상의 L / 하의 32·33 / 신발 260, 여성 상·하의 M·FREE / 신발 230, 키즈 4세·8세. 여성·키즈 의류는 허용하고 화장품(`BEAUTY`, 립스틱·틴트·세럼 등)만 제외합니다.
 - 실패해도 스크린샷을 찍지 않고 **상태코드·응답 요약·HTML/JSON 오류 문구**만 로그로 남깁니다.
   실행 기록은 `logs/apply_YYYYMMDD.jsonl` 에도 남습니다.
 - `config.json` 의 `apply` 항목에 신청 URL·헤더·바디 형식을 지정합니다. `endpoint_template` 기본값은

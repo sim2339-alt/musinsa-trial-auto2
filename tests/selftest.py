@@ -123,6 +123,19 @@ class Selftest(unittest.TestCase):
         self.assertIn("preferred_sizes", cfg)
         self.assertIn("deny_keywords", cfg)
 
+    def test_default_config_is_yeob2_profile(self):
+        """기본 config.json 이 엽2님 가족 기준인지 확인한다."""
+        cfg = m.load_config()
+        self.assertEqual(cfg["size_rules"]["men"]["shoes"], ["260"])
+        self.assertEqual(cfg["size_rules"]["men"]["top"], ["L"])
+        # 여성·키즈 의류는 허용, 화장품만 제외
+        for allowed in ("여성", "우먼즈", "키즈"):
+            self.assertNotIn(allowed, cfg["deny_keywords"])
+        self.assertIn("립스틱", cfg["deny_keywords"])
+        self.assertEqual(cfg["deny_categories"], ["BEAUTY"])
+        # apply 명세는 기본값으로 유지
+        self.assertIn("{event_id}", cfg["apply"]["endpoint_template"])
+
     def test_fetch_events_filtering(self):
         fake_page = {
             "data": {
@@ -159,7 +172,8 @@ class Selftest(unittest.TestCase):
         self.assertIsNone(items[0]["excluded_reason"])
         self.assertEqual(items[1]["excluded_reason"], "립스틱")
         self.assertEqual(items[0]["ratio"], 10.0)
-        self.assertEqual(items[0]["suggested_size"], "L / XL / 100 / 105")
+        # 기본 config.json 은 엽2님 가족 기준(남성 상의 L)으로 동작한다
+        self.assertEqual(items[0]["suggested_size"], "L")
 
     def test_size_rules(self):
         import sizes
@@ -169,11 +183,11 @@ class Selftest(unittest.TestCase):
         self.assertTrue(rules)  # config.json 에 사이즈 규칙이 있어야 함
 
         men = sizes.suggest("남성 오버핏 맨투맨", "무신사 스탠다드", rules)
-        self.assertEqual((men["target"], men["size"]), ("men", "L / XL / 100 / 105"))
+        self.assertEqual((men["target"], men["size"]), ("men", "L"))
         men_shoes = sizes.suggest("남성 스니커즈", "아키클래식", rules)
-        self.assertEqual(men_shoes["size"], "270 / 275")
+        self.assertEqual(men_shoes["size"], "260")
         men_bottom = sizes.suggest("남성 와이드 데님 팬츠", "디키즈", rules)
-        self.assertEqual(men_bottom["size"], "32 / 33 / 34")
+        self.assertEqual(men_bottom["size"], "32 / 33")
 
         women = sizes.suggest("우먼즈 크롭 니트", "효지", rules)
         self.assertEqual((women["target"], women["size"]), ("women", "M / FREE"))
