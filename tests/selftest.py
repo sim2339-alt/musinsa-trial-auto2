@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +26,8 @@ EVENT_DETAIL = {
             {
                 "productId": 79160,
                 "uniqueId": "4604792",
+                "name": "(기모 or 논기모) 플레어 스웻 팬츠 [멜란지그레이]",
+                "isRepresentative": True,
                 "optionItems": [
                     {
                         "no": 27678820,
@@ -133,8 +136,14 @@ class Selftest(unittest.TestCase):
             self.assertNotIn(allowed, cfg["deny_keywords"])
         self.assertIn("립스틱", cfg["deny_keywords"])
         self.assertEqual(cfg["deny_categories"], ["BEAUTY"])
-        # apply 명세는 기본값으로 유지
-        self.assertIn("{event_id}", cfg["apply"]["endpoint_template"])
+        # apply 명세는 실측 확정값(POST /preuser/api/v1/registration)
+        self.assertEqual(
+            cfg["apply"]["endpoint_template"],
+            "https://www.musinsa.com/preuser/api/v1/registration",
+        )
+        self.assertEqual(cfg["apply"]["method"], "POST")
+        self.assertIn("productOptionNo", cfg["apply"]["body_template"])
+        self.assertEqual(cfg["apply"]["int_fields"], ["eventId", "productOptionNo"])
 
     def test_fetch_events_filtering(self):
         fake_page = {
@@ -289,6 +298,11 @@ class Selftest(unittest.TestCase):
         self.assertEqual(option["option_item_no"], 27678822)
         self.assertEqual(option["product_id"], 79160)
         self.assertEqual(option["unique_id"], "4604792")
+        # 신청 바디는 옵션을 3조각으로 나눠 보낸다
+        self.assertEqual(option["option1"], "A. 멜란지그레이")
+        self.assertEqual(option["option2"], "L")
+        self.assertEqual(option["managed_code"], "A. 멜란지그레이^L")
+        self.assertIn("플레어 스웻 팬츠", option["product_name"])
         self.assertEqual(m.resolve_option(EVENT_DETAIL, " xl ")["option_item_no"], 27678823)
         self.assertTrue(m.resolve_option(EVENT_DETAIL, "XL")["out_of_stock"])
         # 요청값이 더 자세할 때만 부분 일치 (100(4세) → 100)
@@ -322,21 +336,49 @@ class Selftest(unittest.TestCase):
         self.assertEqual((option["product_id"], option["option_item_no"]), (1001, 222))
 
     def test_build_apply_request(self):
-        req = m.build_apply_request(51108, "L", detail=EVENT_DETAIL)
+        address = {
+            "delivery_id": "1234567",
+            "receiver": "홍길동",
+            "phone_number": "01000000000",
+            "zipcode": "12345",
+            "address1": "서울시 어딘가",
+            "address2": "101동 1001호",
+            "delivery_message": "문 앞",
+        }
+        req = m.build_apply_request(51108, "L", detail=EVENT_DETAIL, address=address)
         self.assertEqual(req["method"], "POST")
-        self.assertIn("51108", req["url"])
+        self.assertEqual(req["url"], "https://www.musinsa.com/preuser/api/v1/registration")
         self.assertTrue(req["ready"])
         self.assertIsNone(req["error"])
-        self.assertEqual(req["json"]["eventId"], "51108")
-        self.assertEqual(req["json"]["productId"], "79160")
-        self.assertEqual(req["json"]["optionItemNo"], "27678822")
-        self.assertIn("51108", req["headers"]["Referer"])
+        body = req["json"]
+        # 13개 필드가 실제 명세 그대로 채워진다
+        self.assertEqual(
+            set(body),
+            {"eventId", "productUniqueId", "productName", "productOption1", "productOption2",
+             "productOptionNo", "deliveryId", "receiver", "phoneNumber", "zipcode",
+             "address1", "address2", "deliveryMessage"},
+        )
+        self.assertEqual(body["eventId"], 51108)  # 숫자여야 함
+        self.assertIsInstance(body["eventId"], int)
+        self.assertEqual(body["productOptionNo"], 27678822)
+        self.assertIsInstance(body["productOptionNo"], int)
+        self.assertEqual(body["productOption1"], "A. 멜란지그레이")
+        self.assertEqual(body["productOption2"], "L")
+        self.assertEqual(body["productUniqueId"], "4604792")
+        self.assertEqual(body["deliveryId"], "1234567")
+        self.assertEqual(req["headers"]["Referer"], "https://www.musinsa.com/preuser/apply/51108")
 
-        partial = m.build_apply_request(51108, "L")
+        # 배송지가 없으면 ready 가 아니고 무엇이 빠졌는지 알려준다
+        partial = m.build_apply_request(51108, "L", detail=EVENT_DETAIL)
         self.assertFalse(partial["ready"])
-        self.assertIn("{option_item_no}", json.dumps(partial["json"]))
+        self.assertIn("deliveryId", json.dumps(partial["json"]))
+        self.assertTrue(any("배송지" in item for item in partial["missing"]))
 
-        wrong = m.build_apply_request(51108, "XXXL", detail=EVENT_DETAIL)
+        no_detail = m.build_apply_request(51108, "L", address=address)
+        self.assertFalse(no_detail["ready"])
+        self.assertTrue(any("옵션" in item for item in no_detail["missing"]))
+
+        wrong = m.build_apply_request(51108, "XXXL", detail=EVENT_DETAIL, address=address)
         self.assertFalse(wrong["ready"])
         self.assertIn("선택 가능", wrong["error"])
 
@@ -344,17 +386,28 @@ class Selftest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             detail_path = Path(tmp) / "event_51108.json"
             detail_path.write_text(json.dumps(EVENT_DETAIL, ensure_ascii=False), encoding="utf-8")
+            address_path = Path(tmp) / "address.json"
+            address_path.write_text(
+                json.dumps({"deliveryId": "1234567", "receiver": "홍길동",
+                            "phoneNumber": "01000000000", "zipcode": "12345",
+                            "address1": "서울시 어딘가", "address2": "101동"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
             buffer = io.StringIO()
             with patch.object(m, "_append_apply_log", lambda record: None), \
                     patch.object(m, "_post_with_session", side_effect=AssertionError("전송 금지")), \
                     redirect_stdout(buffer):
                 code = m.main(["--apply", "--event", "51108", "--size", "L",
-                               "--detail", str(detail_path)])
+                               "--detail", str(detail_path),
+                               "--address-file", str(address_path)])
         output = buffer.getvalue()
         self.assertEqual(code, 0)
         self.assertIn("드라이런", output)
-        self.assertIn("optionItemNo", output)
+        self.assertIn("productOptionNo", output)
         self.assertIn("27678822", output)
+        self.assertIn("/preuser/api/v1/registration", output)
+        # 개인정보는 로그·콘솔에 그대로 남기지 않는다
+        self.assertNotIn("01000000000", output)
 
     def test_apply_bad_inputs_return_2(self):
         buffer = io.StringIO()
@@ -370,16 +423,101 @@ class Selftest(unittest.TestCase):
         with patch.object(m, "_append_apply_log", lambda record: None), \
                 patch.object(m, "_post_with_session", side_effect=AssertionError("전송 금지")), \
                 redirect_stdout(buffer):
-            code = m.run_apply(51108, "L", send=True)
+            code = m.run_apply(51108, "L", send=True, config_path=None)
         self.assertEqual(code, 2)
         self.assertIn("전송을 중단", buffer.getvalue())
 
     def test_apply_profile_config_loading(self):
         cfg = m.load_config(m.resolve_config_path(None, "yeob2"))
         self.assertEqual(cfg["size_rules"]["men"]["shoes"], ["260"])
-        # 프로필 파일에 apply 항목이 없어도 기본값이 살아 있어야 한다
-        self.assertIn("endpoint_template", cfg["apply"])
-        self.assertIn("{event_id}", cfg["apply"]["endpoint_template"])
+        # 프로필 파일에도 실측 신청 명세가 들어 있어야 한다
+        self.assertEqual(
+            cfg["apply"]["endpoint_template"],
+            "https://www.musinsa.com/preuser/api/v1/registration",
+        )
+        self.assertIn("productOption1", cfg["apply"]["body_template"])
+
+    # ------------------------------------------------------------------
+    # 배송지·엔드포인트 검증·목록 덤프 식별
+    # ------------------------------------------------------------------
+    def test_address_aliases_from_api_response(self):
+        payload = {
+            "data": [
+                {"id": 9001, "name": "집", "mobile": "01011112222", "zipcode": "12345",
+                 "address1": "서울시", "address2": "101동", "isDefault": False},
+                {"id": 9002, "name": "회사", "mobile": "01033334444", "zipcode": "54321",
+                 "address1": "부산시", "address2": "2층", "isDefault": True},
+            ]
+        }
+        picked = m._pick_default_address(payload)
+        self.assertEqual(picked["delivery_id"], "9002")  # 기본 배송지 우선
+        self.assertEqual(picked["receiver"], "회사")
+        self.assertEqual(picked["phone_number"], "01033334444")
+        self.assertEqual(m._pick_default_address({"data": []}), {})
+        self.assertEqual(m._pick_default_address(None), {})
+
+    def test_load_address_from_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "address.json"
+            path.write_text(json.dumps({"deliveryId": "777", "receiver": "홍길동",
+                                        "phoneNumber": "01000000000", "zipcode": "00000",
+                                        "address1": "a", "address2": "b"}, ensure_ascii=False),
+                            encoding="utf-8")
+            address = m.load_address({}, address_path=path)
+        self.assertEqual(address["delivery_id"], "777")
+        self.assertEqual(address["receiver"], "홍길동")
+
+    def test_mask_body_hides_personal_data(self):
+        body = {"phoneNumber": "01000000000", "receiver": "홍길동", "address1": "서울시 강남구",
+                "address2": "101동 1001호", "eventId": 51108}
+        masked = m._mask_body(body)
+        self.assertNotIn("01000000000", json.dumps(masked, ensure_ascii=False))
+        self.assertNotIn("101동 1001호", json.dumps(masked, ensure_ascii=False))
+        self.assertEqual(masked["eventId"], 51108)
+
+    def test_verify_endpoint_detects_post_only_route(self):
+        class FakeResponse:
+            def __init__(self, status):
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with patch.object(m.urllib.request, "urlopen", side_effect=urllib.error.HTTPError(
+                "u", 405, "Method Not Allowed", {}, None)):
+            result = m.verify_apply_endpoint({})
+        self.assertEqual(result["status"], 405)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["url"], "https://www.musinsa.com/preuser/api/v1/registration")
+
+        with patch.object(m.urllib.request, "urlopen", side_effect=urllib.error.HTTPError(
+                "u", 404, "Not Found", {}, None)):
+            self.assertFalse(m.verify_apply_endpoint({})["ok"])
+
+    def test_inspect_parser_flags_campaign_list_dump(self):
+        campaigns = [
+            {"id": 51108, "name": "놈브레 팬츠 체험단 5명 모집", "brand": "놈브레",
+             "startDate": "2026-12-08", "recruitmentCount": 5, "applicantsCount": 744,
+             "target": "men", "suggested_size": "32 / 33"},
+            {"id": 51106, "name": "네거티브쓰리 슈 체험단 5명 모집", "brand": "네거티브쓰리",
+             "startDate": "2026-12-08", "recruitmentCount": 5, "applicantsCount": 1899},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "musinsa_dump.json"
+            path.write_text(json.dumps(campaigns, ensure_ascii=False), encoding="utf-8")
+            detected = inspect_parser.detect_campaign_dump(path)
+            self.assertEqual(len(detected), 2)
+            candidates, warnings = inspect_parser.collect_candidates([path])
+            self.assertEqual(candidates, [])
+            markdown = inspect_parser.render_markdown(
+                candidates, [path], warnings, campaigns=[(path, detected)]
+            )
+        self.assertIn("신청 요청 덤프가 아닙니다", markdown)
+        self.assertIn("51108", markdown)
+        self.assertIn("/preuser/api/v1/registration", markdown)
 
     def test_slim_response_reports_error_text(self):
         info = m._slim_response(

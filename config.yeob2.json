@@ -1,9 +1,7 @@
 {
   "_설명": "엽2님 가족 기준 프로필입니다. 이 파일 내용을 config.json 으로 바꿔 쓰면 엽2님 기준으로 필터됩니다.",
-  "_변경": "2026-12-08 사이즈 규칙(size_rules) 구조 추가. 엽2님 가족 기준은 config.yeob2.json 참고.",
-  "deny_categories": [
-    "BEAUTY"
-  ],
+  "_변경": "2026-12-08 apply 블록(실제 신청 API 13필드)·배송지(address.json/.gitignore) 포함. 필터 값은 config.json 과 동일.",
+  "deny_categories": ["BEAUTY"],
   "deny_keywords": [
     "신생아",
     "배냇",
@@ -21,43 +19,19 @@
   ],
   "size_rules": {
     "men": {
-      "top": [
-        "L"
-      ],
-      "bottom": [
-        "32",
-        "33"
-      ],
-      "shoes": [
-        "260"
-      ]
+      "top": ["L"],
+      "bottom": ["32", "33"],
+      "shoes": ["260"]
     },
     "women": {
-      "top": [
-        "M",
-        "FREE"
-      ],
-      "bottom": [
-        "M",
-        "FREE"
-      ],
-      "shoes": [
-        "230"
-      ]
+      "top": ["M", "FREE"],
+      "bottom": ["M", "FREE"],
+      "shoes": ["230"]
     },
     "kids": {
-      "top": [
-        "100(4세)",
-        "120(8세)"
-      ],
-      "bottom": [
-        "100(4세)",
-        "120(8세)"
-      ],
-      "shoes": [
-        "150~160(4세)",
-        "190~200(8세)"
-      ]
+      "top": ["100(4세)", "120(8세)"],
+      "bottom": ["100(4세)", "120(8세)"],
+      "shoes": ["150~160(4세)", "190~200(8세)"]
     }
   },
   "preferred_sizes": [
@@ -76,5 +50,38 @@
     "190",
     "200"
   ],
-  "max_ratio": 0
+  "max_ratio": 0,
+  "apply": {
+    "method": "POST",
+    "endpoint_template": "https://www.musinsa.com/preuser/api/v1/registration",
+    "detail_url_template": "https://www.musinsa.com/preuser/api/v1/event/events/{event_id}",
+    "list_url_template": "https://www.musinsa.com/preuser/api/v1/event/events?page={page}&size={size}",
+    "headers": {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Origin": "https://www.musinsa.com",
+      "Referer": "https://www.musinsa.com/preuser/apply/{event_id}"
+    },
+    "body_template": {
+      "eventId": "{event_id}",
+      "productUniqueId": "{unique_id}",
+      "productName": "{product_name}",
+      "productOption1": "{option1}",
+      "productOption2": "{option2}",
+      "productOptionNo": "{option_item_no}",
+      "deliveryId": "{delivery_id}",
+      "receiver": "{receiver}",
+      "phoneNumber": "{phone_number}",
+      "zipcode": "{zipcode}",
+      "address1": "{address1}",
+      "address2": "{address2}",
+      "deliveryMessage": "{delivery_message}"
+    },
+    "int_fields": ["eventId", "productOptionNo"],
+    "address": {
+      "file": "address.json",
+      "endpoint": "https://order.musinsa.com/order-service/my/addresses/getMemberAddresses",
+      "defaults": {}
+    }
+  }
 }

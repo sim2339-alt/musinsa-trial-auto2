@@ -257,6 +257,61 @@ def _from_har(data: dict, source: Path) -> list[dict]:
     return entries
 
 
+def detect_campaign_dump(path: Path) -> list[dict]:
+    """main.py --list --out 이 만든 체험단 '목록' 덤프인지 확인한다.
+
+    목록 덤프는 id/name/brand/startDate 같은 필드만 있고 요청 URL·바디가 없다.
+    (2026-12-08 공유된 드라이브 덤프가 이 형식이었다.)
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, list) or not data:
+        return []
+    items = [item for item in data if isinstance(item, dict)]
+    if not items:
+        return []
+    hits = sum(
+        1 for item in items
+        if "id" in item and "name" in item
+        and ("recruitmentCount" in item or "startDate" in item or "brand" in item)
+    )
+    return items if hits >= max(1, len(items) // 2) else []
+
+
+def _campaign_section(campaigns: list[dict], path: Path) -> list[str]:
+    """목록 덤프를 받았을 때의 안내 + 요약 표."""
+    lines = [
+        f"## ❗ {path.name} 은(는) 신청 요청 덤프가 아닙니다",
+        "",
+        f"- 체험단 **목록 {len(campaigns)}건**(`main.py --list --out` 결과 형식)입니다. 요청 URL·헤더·바디가 없어 신청 API를 분석할 수 없습니다.",
+        "- 신청 API 는 이미 실측 확정되었습니다: `POST https://www.musinsa.com/preuser/api/v1/registration` → `docs/apply-api.md` 참고.",
+        "- 다른 사이트/앱 요청까지 직접 확인해야 할 때만 `main.py --inspect` 로 **신청 버튼까지 눌러** `dumps/inspect_*.json` 을 만들면 됩니다.",
+        "",
+        "| # | ID | 브랜드 | 상품 | 대상 | 추천 사이즈 | 모집/신청 |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for index, item in enumerate(campaigns[:30], 1):
+        brand = item.get("brand")
+        brand_name = brand.get("name") if isinstance(brand, dict) else brand
+        lines.append(
+            "| {idx} | {id} | {brand} | {name} | {target} | {size} | {recruit}/{apply} |".format(
+                idx=index,
+                id=_cell(item.get("id"), 12),
+                brand=_cell(brand_name, 16),
+                name=_cell(item.get("name"), 46),
+                target=_cell(item.get("target") or "-", 8),
+                size=_cell(item.get("suggested_size") or "-", 16),
+                recruit=_cell(item.get("recruitmentCount"), 6),
+                apply=_cell(item.get("applicantsCount"), 8),
+            )
+        )
+    if len(campaigns) > 30:
+        lines.append(f"| … | | | 외 {len(campaigns) - 30}건 | | | |")
+    return lines
+
+
 def load_dump(path: Path) -> list[dict]:
     """덤프 한 파일을 정규화된 요청 목록으로 바꾼다."""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -411,7 +466,7 @@ def _status_text(entry: dict) -> str:
 
 
 def render_markdown(candidates: list[dict], paths: list[Path], warnings: list[str],
-                    top: int = 5) -> str:
+                    top: int = 5, campaigns: list[tuple[Path, list[dict]]] | None = None) -> str:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines = [
         "# 체험단 신청 후보 요청 분석",
@@ -434,6 +489,9 @@ def render_markdown(candidates: list[dict], paths: list[Path], warnings: list[st
             "후보 요청이 없습니다. `main.py --inspect` 로 수집할 때 **신청 버튼까지 직접 눌러** 주세요.",
             "(`dumps/` 폴더에 요청이 기록되어야 신청 API를 확정할 수 있습니다.)",
         ]
+        for path, campaigns_in_file in (campaigns or []):
+            lines.append("")
+            lines += _campaign_section(campaigns_in_file, path)
         return "\n".join(lines) + "\n"
 
     lines += [
@@ -535,7 +593,8 @@ def main(argv=None) -> int:
         return 2
 
     candidates, warnings = collect_candidates(paths)
-    markdown = render_markdown(candidates, paths, warnings, top=args.top)
+    campaigns = [(path, items) for path in paths if (items := detect_campaign_dump(path))]
+    markdown = render_markdown(candidates, paths, warnings, top=args.top, campaigns=campaigns)
     print(markdown)
 
     if args.out:

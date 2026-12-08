@@ -6,3 +6,4 @@ accounts.txt
 logs/
 dumps/
 .DS_Store
+address.json

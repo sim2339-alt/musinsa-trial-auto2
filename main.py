@@ -1,9 +1,11 @@
 import argparse
+import copy
 import json
 import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -37,22 +39,50 @@ def _suggest_size(name: str, brand: str, rules: dict | None) -> dict:
 
 
 # 자동 신청 요청 기본값. config.json(config.yeob2.json 등)의 "apply" 항목으로 덮어쓸 수 있다.
-# endpoint_template 은 공개 자료로 확인된 값이 아니라 **가설**이다. dumps 를 분석해
-# inspect_parser.py 1순위 후보의 URL 로 바꿔 넣는 것이 정확하다.
+#
+# 2026-12-08 실측 확정: 무신사 체험단 웹 프런트엔드 번들에서 추출한 실제 신청 명세.
+#  - POST https://www.musinsa.com/preuser/api/v1/registration   (같은 URL GET → 405, 경로 존재 확인)
+#  - 근거 번들: static.msscdn.net/static/front-server/mss-frontend-preuser-web/_next/static/chunks/
+#              669-*.js (postRegistrationV1, preuser baseURL) · pages/preuser/apply/[id]-*.js (요청 바디)
+#  - 상세/목록도 같은 API: /preuser/api/v1/event/events[/{eventId}]
+# 자세한 근거와 필드 의미는 docs/apply-api.md 참고.
 DEFAULT_APPLY = {
     "method": "POST",
-    "endpoint_template": "https://www.musinsa.com/preuser/events/{event_id}/apply",
-    "detail_url_template": "https://www.musinsa.com/preuser/events/{event_id}",
+    "endpoint_template": "https://www.musinsa.com/preuser/api/v1/registration",
+    "detail_url_template": "https://www.musinsa.com/preuser/api/v1/event/events/{event_id}",
+    "list_url_template": (
+        "https://www.musinsa.com/preuser/api/v1/event/events?page={page}&size={size}"
+    ),
     "headers": {
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "application/json",
         "Content-Type": "application/json",
         "Origin": "https://www.musinsa.com",
-        "Referer": "https://www.musinsa.com/preuser/events/{event_id}",
+        "Referer": "https://www.musinsa.com/preuser/apply/{event_id}",
     },
     "body_template": {
         "eventId": "{event_id}",
-        "productId": "{product_id}",
-        "optionItemNo": "{option_item_no}",
+        "productUniqueId": "{unique_id}",
+        "productName": "{product_name}",
+        "productOption1": "{option1}",
+        "productOption2": "{option2}",
+        "productOptionNo": "{option_item_no}",
+        "deliveryId": "{delivery_id}",
+        "receiver": "{receiver}",
+        "phoneNumber": "{phone_number}",
+        "zipcode": "{zipcode}",
+        "address1": "{address1}",
+        "address2": "{address2}",
+        "deliveryMessage": "{delivery_message}",
+    },
+    # 이 필드는 JSON 숫자로 보내야 한다(웹 프런트엔드도 Number()/number 로 보냄).
+    "int_fields": ["eventId", "productOptionNo"],
+    # 배송지는 개인정보이므로 코드에 넣지 않는다. address.json 또는 --default-address 로 채운다.
+    "address": {
+        "file": "address.json",
+        "endpoint": (
+            "https://order.musinsa.com/order-service/my/addresses/getMemberAddresses"
+        ),
+        "defaults": {},
     },
 }
 
@@ -84,7 +114,7 @@ def load_config(path: str | os.PathLike | None = None) -> dict:
         "deny_keywords": [],
         "preferred_sizes": ["L", "XL", "100", "105", "32", "33", "34", "FREE", "F"],
         "max_ratio": 0,
-        "apply": dict(DEFAULT_APPLY),
+        "apply": copy.deepcopy(DEFAULT_APPLY),
     }
     config_file = Path(path) if path else CONFIG_PATH
     if config_file.exists():
@@ -246,10 +276,12 @@ def fetch_preuser_events(max_pages: int = 5, use_browser_fallback: bool = True,
     deny_kw = [k.lower() for k in cfg.get("deny_keywords", [])]
     all_items: list[dict] = []
 
-    # 1) 직접 JSON 요청 시도
+    # 1) 직접 JSON 요청 시도 (2026-12-08 실측: /preuser/api/v1/event/events)
+    apply_cfg = _deep_merge(DEFAULT_APPLY, cfg.get("apply") or {})
+    list_template = apply_cfg.get("list_url_template") or DEFAULT_APPLY["list_url_template"]
     direct_ok = True
     for page_idx in range(max_pages):
-        url = f"https://www.musinsa.com/preuser/main?page={page_idx}&size=50"
+        url = _fill(list_template, {"page": page_idx, "size": 100})
         data = _fetch_json_direct(url)
         if data is None:
             direct_ok = False
@@ -608,11 +640,29 @@ def _norm_size(value) -> str:
     return "".join(str(value or "").split()).upper()
 
 
+def _size_value(values: list[dict]) -> dict | None:
+    """optionValues 에서 사이즈 축 값을 고른다(optionName 이 '사이즈').
+
+    축 이름이 없으면 마지막 값을 쓴다(무신사 옵션은 [컬러, 사이즈] 순서로 내려온다).
+    """
+    if not values:
+        return None
+    for value in values:
+        name = str(value.get("optionName") or "").lower()
+        if "사이즈" in name or "size" in name:
+            return value
+    return values[-1]
+
+
 def resolve_option(detail: dict, size: str) -> dict:
     """이벤트 상세 JSON 에서 요청 사이즈에 해당하는 옵션 항목을 찾는다.
 
-    반환: {"product_id", "unique_id", "option_item_no", "managed_code",
-           "size_code", "size_name", "out_of_stock", "available"}
+    무신사 신청 바디는 옵션을 세 조각으로 나눠 보낸다(실제 프런트엔드 로직):
+      productOption1 = 첫 번째 축 값(보통 컬러), productOption2 = 두 번째 축 값(사이즈),
+      productOptionNo = optionItems[].no (managedCode == "옵션1^옵션2" 로 찾음)
+
+    반환: {"product_id", "unique_id", "product_name", "option_item_no", "managed_code",
+           "option1", "option2", "size_code", "size_name", "out_of_stock", "available"}
     없으면 ValueError(선택 가능한 사이즈 목록 포함).
     """
     data = detail.get("data", detail) if isinstance(detail, dict) else {}
@@ -633,19 +683,21 @@ def resolve_option(detail: dict, size: str) -> dict:
             ).strip(" /")
             if label and label not in labels:
                 labels.append(label)
-            for value in values:
-                code = _norm_size(value.get("code") or value.get("name"))
-                if not code:
-                    continue
-                if code == wanted and exact is None:
-                    exact = (product, item, value)
-                elif (
-                    partial is None
-                    and wanted.startswith(code)
-                    and (code.isdigit() or len(code) >= 2)
-                ):
-                    # 요청값이 더 자세할 때만 허용: "100(4세)" → "100"
-                    partial = (product, item, value)
+            value = _size_value(values)
+            if not value:
+                continue
+            code = _norm_size(value.get("code") or value.get("name"))
+            if not code:
+                continue
+            if code == wanted and exact is None:
+                exact = (product, item, value)
+            elif (
+                partial is None
+                and wanted.startswith(code)
+                and (code.isdigit() or len(code) >= 2)
+            ):
+                # 요청값이 더 자세할 때만 허용: "100(4세)" → "100"
+                partial = (product, item, value)
     hit = exact or partial
     if not hit:
         raise ValueError(
@@ -653,11 +705,16 @@ def resolve_option(detail: dict, size: str) -> dict:
             + (", ".join(labels[:40]) if labels else "없음")
         )
     product, item, value = hit
+    values = item.get("optionValues") or []
+    first = values[0] if values else {}
     return {
         "product_id": product.get("productId"),
         "unique_id": product.get("uniqueId"),
+        "product_name": product.get("name") or data.get("productName"),
         "option_item_no": item.get("no"),
         "managed_code": item.get("managedCode"),
+        "option1": first.get("name") or first.get("code") or "",
+        "option2": value.get("name") or value.get("code") or "",
         "size_code": value.get("code"),
         "size_name": value.get("name"),
         "out_of_stock": bool(item.get("outOfStock")),
@@ -672,12 +729,141 @@ def _fill(template: str, mapping: dict) -> str:
     return text
 
 
+ADDRESS_KEYS = {
+    "delivery_id": "deliveryId",
+    "receiver": "receiver",
+    "phone_number": "phoneNumber",
+    "zipcode": "zipcode",
+    "address1": "address1",
+    "address2": "address2",
+    "delivery_message": "deliveryMessage",
+}
+
+
+def _address_from_object(obj: dict) -> dict:
+    """배송지 원본(저장 파일·주소 API 응답)을 신청 바디 키로 바꾼다.
+
+    신청 API 가 쓰는 이름(deliveryId/receiver/phoneNumber/...)과
+    주소 API 가 주는 이름(id/name/mobile/zipcode/address1/address2)을 모두 받는다.
+    """
+    if not isinstance(obj, dict):
+        return {}
+    aliases = {
+        "delivery_id": ("delivery_id", "deliveryId", "id", "addressId"),
+        "receiver": ("receiver", "name", "receiverName"),
+        "phone_number": ("phone_number", "phoneNumber", "mobile", "phone"),
+        "zipcode": ("zipcode", "zipCode", "zipNo", "postCode"),
+        "address1": ("address1", "address", "addr1", "roadAddress"),
+        "address2": ("address2", "addr2", "detailAddress"),
+        "delivery_message": ("delivery_message", "deliveryMessage", "message"),
+    }
+    result = {}
+    for key, names in aliases.items():
+        for name in names:
+            value = obj.get(name)
+            if value not in (None, ""):
+                result[key] = str(value)
+                break
+    return result
+
+
+def _pick_default_address(payload) -> dict:
+    """주소 API 응답에서 기본 배송지를 고른다(응답 형태가 여러 가지라 방어적으로 처리)."""
+    if isinstance(payload, dict):
+        for key in ("data", "addresses", "list", "content", "items"):
+            inner = payload.get(key)
+            if isinstance(inner, (list, dict)):
+                payload = inner
+                break
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, list):
+        return {}
+    mapped = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        address = _address_from_object(item)
+        if not address.get("delivery_id"):
+            continue
+        flag = item.get("isDefault") or item.get("default") or item.get("isDefaultAddress")
+        mapped.append((bool(flag), address))
+    for is_default, address in mapped:
+        if is_default:
+            return address
+    return mapped[0][1] if mapped else {}
+
+
+def load_address(cfg: dict | None = None, address_path=None, fetch_default: bool = False,
+                 timeout: int = 15) -> dict:
+    """신청에 쓸 배송지를 구한다. 우선순위: 파일 → 설정 기본값 → 주소 API.
+
+    개인정보는 코드/저장소에 넣지 않는다. address.json 은 .gitignore 대상이다.
+    """
+    cfg = cfg or load_config()
+    address_cfg = ((cfg.get("apply") or {}).get("address") or {})
+    path = Path(address_path or BASE_DIR / (address_cfg.get("file") or "address.json"))
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            picked = _address_from_object(data if isinstance(data, dict) else {})
+            if not picked and isinstance(data, dict):
+                picked = _pick_default_address(data)
+            if picked.get("delivery_id"):
+                return picked
+        except Exception:
+            pass
+    defaults = _address_from_object(address_cfg.get("defaults") or {})
+    if defaults.get("delivery_id"):
+        return defaults
+    if fetch_default:
+        return fetch_default_address(cfg, timeout=timeout)
+    return {}
+
+
+def fetch_default_address(cfg: dict | None = None, timeout: int = 15) -> dict:
+    """로그인 세션으로 기본 배송지를 읽는다(무신사 주문서비스).
+
+    서버 IP 에서는 Cloudflare 차단으로 실패할 수 있고, 그때는 address.json 을 쓴다.
+    """
+    cfg = cfg or load_config()
+    endpoint = ((cfg.get("apply") or {}).get("address") or {}).get("endpoint")
+    if not endpoint:
+        return {}
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return {}
+    if not STATE_PATH.exists():
+        return {}
+    with sync_playwright() as p:
+        ctx = p.request.new_context(
+            storage_state=str(STATE_PATH),
+            user_agent=UA,
+            timeout=timeout * 1000,
+            extra_http_headers={"Accept": "application/json"},
+        )
+        try:
+            resp = ctx.get(endpoint)
+            if resp.status != 200:
+                return {}
+            return _pick_default_address(json.loads(resp.text()))
+        except Exception:
+            return {}
+        finally:
+            try:
+                ctx.dispose()
+            except Exception:
+                pass
+
+
 def build_apply_request(event_id, size: str, detail: dict | None = None,
-                        cfg: dict | None = None, product_id=None) -> dict:
+                        cfg: dict | None = None, product_id=None,
+                        address: dict | None = None) -> dict:
     """신청 요청 명세를 만든다(전송은 하지 않는다).
 
-    반환: {"method", "url", "headers", "json", "ready"(옵션 확정 여부),
-           "option", "error"}
+    반환: {"method", "url", "headers", "json", "ready"(옵션·배송지 확정 여부),
+           "option", "address", "missing", "error"}
     """
     cfg = cfg or load_config()
     apply_cfg = _deep_merge(DEFAULT_APPLY, cfg.get("apply") or {})
@@ -688,23 +874,45 @@ def build_apply_request(event_id, size: str, detail: dict | None = None,
             option = resolve_option(detail, size)
         except ValueError as exc:
             error = str(exc)
+    address = address if address is not None else {}
 
     mapping = {
         "event_id": int(event_id),
         "size": size,
         "product_id": (option or {}).get("product_id") or product_id or "{product_id}",
-        "option_item_no": (option or {}).get("option_item_no") or "{option_item_no}",
+        "product_name": (option or {}).get("product_name") or "{product_name}",
         "unique_id": (option or {}).get("unique_id") or "{unique_id}",
+        "option1": (option or {}).get("option1") or "{option1}",
+        "option2": (option or {}).get("option2") or "{option2}",
+        "option_item_no": (option or {}).get("option_item_no") or "{option_item_no}",
     }
+    for key, body_key in ADDRESS_KEYS.items():
+        mapping[key] = (address or {}).get(key) or "{" + key + "}"
+
     headers = {
         name: _fill(value, mapping)
         for name, value in (apply_cfg.get("headers") or {}).items()
     }
-    body = {
-        key: _fill(value, mapping) if isinstance(value, str) else value
-        for key, value in (apply_cfg.get("body_template") or {}).items()
-    }
-    ready = option is not None and "{option_item_no}" not in json.dumps(body)
+    int_fields = set(apply_cfg.get("int_fields") or [])
+    body = {}
+    for key, value in (apply_cfg.get("body_template") or {}).items():
+        filled = _fill(value, mapping) if isinstance(value, str) else value
+        if key in int_fields and isinstance(filled, str):
+            try:
+                filled = int(filled)
+            except ValueError:
+                pass
+        body[key] = filled
+
+    missing = []
+    if option is None:
+        missing.append("옵션(--size + 상세 JSON)")
+    if not (address or {}).get("delivery_id"):
+        missing.append("배송지(address.json 또는 --default-address)")
+    leftover = [key for key, value in body.items() if isinstance(value, str) and "{" in value]
+    if leftover:
+        missing.append("값 미확정 필드: " + ", ".join(leftover))
+    ready = option is not None and bool((address or {}).get("delivery_id")) and not leftover
     return {
         "method": (apply_cfg.get("method") or "POST").upper(),
         "url": _fill(apply_cfg.get("endpoint_template") or "", mapping),
@@ -712,6 +920,8 @@ def build_apply_request(event_id, size: str, detail: dict | None = None,
         "json": body,
         "ready": ready,
         "option": option,
+        "address": address or {},
+        "missing": missing,
         "error": error,
     }
 
@@ -838,11 +1048,43 @@ def _append_apply_log(record: dict) -> None:
         pass
 
 
+def _mask_secret(value: str, keep: int = 3) -> str:
+    text = str(value or "")
+    if len(text) <= keep:
+        return "*" * len(text)
+    return text[:keep] + "*" * (len(text) - keep)
+
+
+def _mask_body(body: dict) -> dict:
+    """콘솔 출력용 바디. 전화번호·주소·수령인은 가려서 보여준다."""
+    masked = dict(body or {})
+    for key, keep in (("phoneNumber", 5), ("receiver", 1), ("address1", 6), ("address2", 4)):
+        value = masked.get(key)
+        # 아직 채워지지 않은 템플릿 값({...})은 가리지 않는다
+        if isinstance(value, str) and value and "{" not in value:
+            masked[key] = _mask_secret(value, keep)
+    return masked
+
+
+def _describe_address(address: dict) -> str:
+    """콘솔·로그에 남길 배송지 요약. 전화번호와 상세주소는 가린다."""
+    if not address:
+        return "(없음)"
+    return (
+        f"deliveryId={address.get('delivery_id')} "
+        f"수령인={_mask_secret(address.get('receiver', ''), 1)} "
+        f"연락처={_mask_secret(address.get('phone_number', ''), 5)} "
+        f"우편번호={address.get('zipcode') or '-'}"
+    )
+
+
 def run_apply(event_id, size, send: bool = False,
               config_path: str | os.PathLike | None = None,
               detail_path: str | os.PathLike | None = None,
               product_id=None, fetch_detail: bool = False,
-              timeout: int = 20) -> int:
+              timeout: int = 20,
+              address_path: str | os.PathLike | None = None,
+              fetch_address: bool = False) -> int:
     """자동 신청 뼈대.
 
     기본은 드라이런(요청 명세만 출력)이고, `--send` 일 때만 실제 POST 한다.
@@ -875,15 +1117,21 @@ def run_apply(event_id, size, send: bool = False,
         else:
             print("[신청] 상세 JSON 수신 성공", flush=True)
 
-    request = build_apply_request(event_id, size, detail=detail, cfg=cfg, product_id=product_id)
+    request = build_apply_request(
+        event_id, size, detail=detail, cfg=cfg, product_id=product_id,
+        address=load_address(cfg, address_path=address_path, fetch_default=fetch_address,
+                             timeout=timeout),
+    )
     print(f"[신청] {request['method']} {request['url']}", flush=True)
     print(f"[신청] 헤더: {json.dumps(request['headers'], ensure_ascii=False)}", flush=True)
-    print(f"[신청] 바디: {json.dumps(request['json'], ensure_ascii=False)}", flush=True)
+    print(f"[신청] 바디: {json.dumps(_mask_body(request['json']), ensure_ascii=False)}", flush=True)
+    print(f"[신청] 배송지: {_describe_address(request.get('address') or {})}", flush=True)
     if request.get("option"):
         option = request["option"]
         print(
-            f"[신청] 옵션 확정: {option.get('size_name') or option.get('size_code')} "
-            f"(optionItemNo={option.get('option_item_no')}, 상품 {option.get('product_id')})",
+            f"[신청] 옵션 확정: {option.get('option1')} / {option.get('option2')} "
+            f"(productOptionNo={option.get('option_item_no')}, "
+            f"상품 {option.get('product_id')} {option.get('product_name') or ''})",
             flush=True,
         )
         if option.get("out_of_stock"):
@@ -893,17 +1141,18 @@ def run_apply(event_id, size, send: bool = False,
 
     if not send:
         if not request["ready"]:
-            print("[신청] 옵션 미확정: --detail 또는 --fetch-detail 로 상세 JSON을 주면 "
-                  "optionItemNo·productId 까지 채워집니다.", flush=True)
+            print("[신청] 미확정: " + ", ".join(request.get("missing") or []), flush=True)
         print("[드라이런] 요청만 만들었습니다. 실제 전송은 --send (자택 PC 전용).", flush=True)
         _append_apply_log({"ts": datetime.now().isoformat(timespec="seconds"),
                            "event_id": event_id, "size": size, "mode": "dry-run",
                            "url": request["url"], "body": request["json"],
+                           "delivery_id": (request.get("address") or {}).get("delivery_id"),
                            "ready": request["ready"]})
         return 0
 
     if not request["ready"]:
-        print("[신청] 사이즈 옵션을 확정하지 못해 전송을 중단했습니다.", flush=True)
+        print("[신청] 확정하지 못한 값이 있어 전송을 중단했습니다: "
+              + ", ".join(request.get("missing") or []), flush=True)
         return 2
     if not STATE_PATH.exists():
         print("[신청] 로그인 상태 파일(musinsa_state.json)이 없습니다. --login 으로 먼저 로그인하세요.", flush=True)
@@ -934,6 +1183,39 @@ def run_apply(event_id, size, send: bool = False,
     return 0 if ok else 1
 
 
+def verify_apply_endpoint(cfg: dict | None = None, timeout: int = 15) -> dict:
+    """신청 엔드포인트가 살아 있는지 확인한다(전송 없이 GET 만).
+
+    실제 무신사 신청 API 는 POST 전용이라 GET 에 405 Method Not Allowed 를 돌려준다.
+    404 면 경로가 바뀐 것이고, 401/403 이면 차단/로그인 문제다.
+    """
+    cfg = cfg or load_config()
+    apply_cfg = _deep_merge(DEFAULT_APPLY, cfg.get("apply") or {})
+    url = apply_cfg.get("endpoint_template") or ""
+    url = re.sub(r"\{[a-z_]+\}", "", url).rstrip("/")
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": UA, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+    except Exception as exc:
+        return {"url": url, "status": None, "ok": False,
+                "note": f"{type(exc).__name__}: {exc}"}
+    ok = status == 405
+    note = ""
+    if status == 405:
+        note = "POST 전용 경로 확인(정상)"
+    elif status == 404:
+        note = "경로가 바뀌었을 가능성이 큼(404)"
+    elif status in (401, 403):
+        note = "차단 또는 로그인 필요(자택 PC/로그인 세션에서 재시도 권장)"
+    return {"url": url, "status": status, "ok": ok, "note": note}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="무신사 체험단 자동화 CLI")
     parser.add_argument("--login", action="store_true", help="무신사 로그인 창 열기")
@@ -952,6 +1234,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--detail", type=str, default=None, help="이벤트 상세 JSON 파일 경로")
     parser.add_argument("--product-id", type=int, default=None, help="상품 ID 직접 지정")
     parser.add_argument("--fetch-detail", action="store_true", help="--apply 시 상세 JSON을 먼저 조회")
+    parser.add_argument("--address-file", type=str, default=None,
+                        help="배송지 JSON 파일 경로 (기본 address.json, .gitignore 대상)")
+    parser.add_argument("--default-address", action="store_true",
+                        help="로그인 세션으로 무신사 기본 배송지를 불러와 쓴다")
+    parser.add_argument("--verify-api", action="store_true",
+                        help="신청 엔드포인트 존재 확인 (GET 만, 전송 없음)")
     parser.add_argument("--timeout", type=int, default=20, help="전송 타임아웃(초)")
     return parser
 
@@ -970,7 +1258,14 @@ def main(argv=None) -> int:
             product_id=args.product_id,
             fetch_detail=args.fetch_detail,
             timeout=args.timeout,
+            address_path=args.address_file,
+            fetch_address=args.default_address,
         )
+    if args.verify_api:
+        result = verify_apply_endpoint(load_config(config_path), timeout=args.timeout)
+        print(f"[검증] GET {result['url']}", flush=True)
+        print(f"[검증] 상태코드: {result['status']} — {result['note']}", flush=True)
+        return 0 if result["ok"] else 1
     if args.login:
         run_login(login_id=args.login_id)
     elif args.inspect:

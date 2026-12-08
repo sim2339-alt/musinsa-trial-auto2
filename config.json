@@ -1,6 +1,6 @@
 {
   "_설명": "무신사 체험단 필터 및 선호 사이즈 설정입니다. 메모장으로 열어 값만 고치면 됩니다.",
-  "_변경": "2026-12-08 엽2님 가족 기준(남성 L/32·33/260, 여성 M·FREE/230, 키즈 4·8세)을 기본값으로 반영. 사이즈 규칙은 size_rules 구조를 사용합니다. 여성·키즈 의류는 허용하고 화장품(BEAUTY)만 제외합니다.",
+  "_변경": "2026-12-08 apply 블록을 실제 신청 API 실측값으로 교체(POST /preuser/api/v1/registration, 바디 13필드). 배송지는 개인정보라 코드/저장소에 넣지 않고 address.json 또는 --default-address 로 채웁니다.",
   "deny_categories": ["BEAUTY"],
   "deny_keywords": [
     "신생아", "배냇", "바디슈트", "출산",
@@ -25,21 +25,38 @@
   },
   "preferred_sizes": ["L", "M", "FREE", "F", "32", "33", "260", "230", "100", "120", "150", "160", "190", "200"],
   "max_ratio": 0,
-  "_apply_설명": "자동 신청 요청 명세입니다. endpoint_template 은 공개 자료로 확인되지 않은 가설이라, dumps 분석(inspect_parser.py) 1순위 후보의 URL·헤더·바디로 바꿔 넣어야 정확합니다. body_template 의 {event_id}/{product_id}/{option_item_no} 는 실행할 때 채워집니다.",
+  "_apply_설명": "자동 신청 요청 명세(2026-12-08 실측 확정). 근거는 docs/apply-api.md. int_fields 의 필드는 JSON 숫자로 보냅니다. body_template 의 {event_id}/{unique_id}/{product_name}/{option1}/{option2}/{option_item_no} 는 상세 JSON에서, 나머지 {delivery_id}/{receiver}/{phone_number}/{zipcode}/{address1}/{address2}/{delivery_message} 는 address.json 에서 채워집니다.",
   "apply": {
     "method": "POST",
-    "endpoint_template": "https://www.musinsa.com/preuser/events/{event_id}/apply",
-    "detail_url_template": "https://www.musinsa.com/preuser/events/{event_id}",
+    "endpoint_template": "https://www.musinsa.com/preuser/api/v1/registration",
+    "detail_url_template": "https://www.musinsa.com/preuser/api/v1/event/events/{event_id}",
+    "list_url_template": "https://www.musinsa.com/preuser/api/v1/event/events?page={page}&size={size}",
     "headers": {
-      "Accept": "application/json, text/plain, */*",
+      "Accept": "application/json",
       "Content-Type": "application/json",
       "Origin": "https://www.musinsa.com",
-      "Referer": "https://www.musinsa.com/preuser/events/{event_id}"
+      "Referer": "https://www.musinsa.com/preuser/apply/{event_id}"
     },
     "body_template": {
       "eventId": "{event_id}",
-      "productId": "{product_id}",
-      "optionItemNo": "{option_item_no}"
+      "productUniqueId": "{unique_id}",
+      "productName": "{product_name}",
+      "productOption1": "{option1}",
+      "productOption2": "{option2}",
+      "productOptionNo": "{option_item_no}",
+      "deliveryId": "{delivery_id}",
+      "receiver": "{receiver}",
+      "phoneNumber": "{phone_number}",
+      "zipcode": "{zipcode}",
+      "address1": "{address1}",
+      "address2": "{address2}",
+      "deliveryMessage": "{delivery_message}"
+    },
+    "int_fields": ["eventId", "productOptionNo"],
+    "address": {
+      "file": "address.json",
+      "endpoint": "https://order.musinsa.com/order-service/my/addresses/getMemberAddresses",
+      "defaults": {}
     }
   }
 }
